@@ -2,13 +2,18 @@
 #include "../LP_MSPM0G3507_SW/LP_MSPM0G3507/bsp.h"
 #include "../LP_MSPM0G3507_SW/LP_MSPM0G3507/timer.h"
 #include "../LP_MSPM0G3507_SW/LP_MSPM0G3507/tone_pitch.h"
+#include "../LP_MSPM0G3507_SW/LP_MSPM0G3507/MKII.h"
 #include <stdint.h>
+#include <stdbool.h>
+
+#define FALSE 0
+#define TRUE  1
 
 #define PROJECT_CLOCK_FREQUENCY 4000000u
 #define TIMERA1_AS_GPT ((GPTIMER_Regs *)TIMA1)
 
 // ------------------- BPM + Note Lengths -------------------
-#define BPM           170u
+#define BPM           140u
 #define QUARTER_MS    (60000u / BPM)
 #define EIGHTH_MS     (QUARTER_MS / 2)
 #define SIXTEENTH_MS    (EIGHTH_MS/2)
@@ -363,41 +368,106 @@ static Timer_PWMConfig TimerA1PWMConfig =
     .duty = 500
 };
 
-// ------------------- MAIN -------------------
 int main(void)
 {
-    InitializeLaunchpad(PROJECT_CLOCK_FREQUENCY);
+    InitializeBoosterpack(PROJECT_CLOCK_FREQUENCY);   // for S1/S2
     InitializeTimerClock(TIMERA1_AS_GPT, &TimerA1ClockConfig);
     InitializeTimerPWM(TIMERA1_AS_GPT, &TimerA1PWMConfig);
 
     const uint32_t bus_div = 4u;
     const uint32_t tick_hz = PROJECT_CLOCK_FREQUENCY / bus_div;
 
+    bool playing = false;        // start with song NOT playing
+    uint8_t S1_Pressed = FALSE;  // edge-detect flags
+    uint8_t S2_Pressed = FALSE;
+
+    uint32_t note_index = 0;     // which note we are on
+    uint32_t remaining_ms = 0;   // time left on current note
+    uint32_t current_period = 0; // last used period (for resume)
+
     while (1)
     {
-        // ---- PLAY THE MELODY ----
-        for (uint32_t i = 0; i < MELODY_LENGTH; i++)
-        {
-            uint32_t freq = melody_freq[i];
-            uint32_t dur  = melody_dur_ms[i];
+        // ----------------- HANDLE S1 (PAUSE ONLY) -----------------
+        if (BP_ReadS1()) {
+            S1_Pressed = TRUE;
+        }
+        if (!BP_ReadS1() && S1_Pressed) {
+            S1_Pressed = FALSE;
 
-            uint32_t period = tick_hz / freq;
-            if (period < 2) period = 2;
-
-            // Update timer period for this note
-            TimerA1TimerConfig.period = period;
-            InitializeTimerCompare(TIMERA1_AS_GPT, &TimerA1TimerConfig);
-
-            // 50% duty cycle
-            TimerA1PWMConfig.duty = period >> 1;
-            UpdateDutyCycle(TIMERA1_AS_GPT, &TimerA1PWMConfig);
-
-            EnableTimer(TIMERA1_AS_GPT);
-
-            delay_ms(dur);  // <-- Quarter vs eighth handled here
+            if (playing) {
+                // pause: freeze song and mute buzzer
+                playing = false;
+                TimerA1PWMConfig.duty = 0;
+                UpdateDutyCycle(TIMERA1_AS_GPT, &TimerA1PWMConfig);
+            }
+            // if already paused, S1 does nothing
         }
 
-        // Optional delay between loops:
-        // delay_ms(500);
+        // ----------------- HANDLE S2 (START / RESUME) -----------------
+        if (BP_ReadS2()) {
+            S2_Pressed = TRUE;
+        }
+        if (!BP_ReadS2() && S2_Pressed) {
+            S2_Pressed = FALSE;
+
+            // S2 always means "play" (start or resume)
+            playing = true;
+
+            // If we already finished the whole song, restart from beginning
+            if (note_index >= MELODY_LENGTH) {
+                note_index = 0;
+                remaining_ms = 0;
+            }
+
+            // If we were paused in the middle of a note, just restore duty
+            if (remaining_ms > 0 && current_period > 0) {
+                TimerA1PWMConfig.duty = current_period >> 1;
+                UpdateDutyCycle(TIMERA1_AS_GPT, &TimerA1PWMConfig);
+                EnableTimer(TIMERA1_AS_GPT);
+            }
+        }
+
+        // ----------------- SONG PLAYBACK ENGINE -----------------
+        if (playing) {
+            // Need to (re)start a note?
+            if (remaining_ms == 0 && note_index < MELODY_LENGTH) {
+                uint32_t freq = melody_freq[note_index];
+                uint32_t dur  = melody_dur_ms[note_index];
+
+                uint32_t period = tick_hz / freq;
+                if (period < 2) period = 2;
+                current_period = period;   // remember for resume
+
+                // Configure timer for this note
+                TimerA1TimerConfig.period = period;
+                InitializeTimerCompare(TIMERA1_AS_GPT, &TimerA1TimerConfig);
+
+                TimerA1PWMConfig.duty = period >> 1;  // 50% duty
+                UpdateDutyCycle(TIMERA1_AS_GPT, &TimerA1PWMConfig);
+                EnableTimer(TIMERA1_AS_GPT);
+
+                remaining_ms = dur;
+            }
+
+            if (remaining_ms > 0) {
+                delay_ms(1);
+                remaining_ms--;
+
+                // Finished this note?
+                if (remaining_ms == 0) {
+                    note_index++;
+
+                    // Finished the whole song → stop and mute
+                    if (note_index >= MELODY_LENGTH) {
+                        playing = false;
+                        TimerA1PWMConfig.duty = 0;
+                        UpdateDutyCycle(TIMERA1_AS_GPT, &TimerA1PWMConfig);
+                    }
+                }
+            }
+        } else {
+            // paused or not started: just idle but still poll buttons
+            delay_ms(1);
+        }
     }
 }
